@@ -1,0 +1,370 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  app-backups-on-s3: dump-track backup bucket (aws-cli-sync + rclone tracks).
+  Versioned + Object-Locked, Block Public Access on, SSE-S3, TLS-only bucket
+  policy, server access logs to a second bucket, and two lifecycle
+  rules: backups/ dumps archived by age, superseded uploads/ versions archived
+  once noncurrent, with an expiration rule at UploadVersionExpireDays (S3 skips
+  versions that are still locked).
+  Deploys to the account and Region of the stack. See README.md.
+
+  NOTE: This template is for the DUMP tracks only. The restic repository bucket
+  is intentionally different (STANDARD, no Object Lock, no archive lifecycle) —
+  see docs/restic-immutability-tradeoff.md. Do not point restic at this bucket.
+
+# ---------------------------------------------------------------------------
+# Parameters — let the reader choose a bucket name and, deliberately, the
+# Object Lock mode + retention. GOVERNANCE is the default (reversible, demo-safe).
+# COMPLIANCE is offered but flagged as irreversible in the description.
+# ---------------------------------------------------------------------------
+Parameters:
+  BucketName:
+    Type: String
+    Description: >
+      Globally-unique name for the backup bucket. Choose your own name. Names that
+      start with amzn-s3-demo- are reserved for documentation examples.
+    AllowedPattern: "^(?!xn--)(?!sthree-)(?!amzn-s3-demo-)(?!.*\\.\\.)(?!\\d+\\.\\d+\\.\\d+\\.\\d+$)(?!.*-s3alias$)(?!.*--ol-s3$)[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    ConstraintDescription: >
+      Must follow S3 bucket naming rules: 3-63 characters, lowercase letters,
+      numbers, dots and hyphens, starting and ending with a letter or number, no
+      consecutive dots, not formatted as an IP address, and not starting with
+      xn--, sthree- or amzn-s3-demo- or ending with -s3alias or --ol-s3.
+
+  ObjectLockMode:
+    Type: String
+    Default: GOVERNANCE
+    AllowedValues: [GOVERNANCE, COMPLIANCE]
+    Description: >
+      Object Lock default retention mode.
+      GOVERNANCE (default): retention can be bypassed by a principal holding
+        s3:BypassGovernanceRetention - safe for demos and anything you may tear down.
+      COMPLIANCE: nobody, not even the account root, can delete a locked version
+        before it expires, and retention can only be extended, never shortened.
+        Irreversible. Only choose this for genuine regulated-retention needs.
+        See docs/object-lock-modes.md.
+
+  ObjectLockRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: >
+      Default retention period (days) applied to every new object version.
+      With COMPLIANCE mode this is a hard, unshortenable commitment: size it
+      deliberately (e.g. 2557 for a 7-year regulatory hold, which covers the
+      leap days in any 7-year span).
+
+  ArchiveDumpsAfterDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: >
+      Age (days since creation) after which a DB dump under backups/ transitions
+      to DEEP_ARCHIVE. Dumps use unique timestamped keys, so they never become
+      "noncurrent": they must be archived by age. While nightly backups keep
+      running, the newest dumps are younger than this and stay in Standard. If
+      backups stop for longer than this, the newest dump is archived too, and the
+      drill reports SKIPPED and exits non-zero. Set this above the longest backup
+      outage you would tolerate.
+
+  MinSizeToArchiveBytes:
+    Type: Number
+    Default: 131072
+    MinValue: 0
+    Description: >
+      Minimum object size (bytes) eligible for Deep Archive transition.
+      Default 131072 = 128 KB, matching S3's own default floor. Objects smaller
+      than this stay in Standard on purpose: transition requests, ~40 KB of
+      per-object Glacier metadata overhead, and Deep Archive's 180-day minimum
+      billing duration make archiving small objects cost more than keeping them.
+      Lower it only if you have measured that archiving actually saves money.
+
+  ArchiveOldUploadVersionsAfterDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: >
+      Days after an uploads/ object version becomes noncurrent (i.e. was
+      superseded by a newer upload of the same file) before it transitions to
+      DEEP_ARCHIVE. The current version of every upload stays in Standard.
+
+  UploadVersionExpireDays:
+    Type: Number
+    Default: 365
+    MinValue: 1
+    Description: >
+      Days after an uploads/ version becomes noncurrent when the expiration
+      rule applies to it. Locked versions are skipped; see README Costs. Keep
+      this >= ObjectLockRetentionDays (the default retention has then passed)
+      and >= 180 days past ArchiveOldUploadVersionsAfterDays (Deep Archive
+      minimum storage duration). bucket-setup.sh enforces both minimums; this
+      template does not.
+
+Resources:
+  # -------------------------------------------------------------------------
+  # Server access logs for the backup bucket. A separate bucket, because a
+  # bucket must not log to itself. Logs expire after 90 days.
+  # -------------------------------------------------------------------------
+  AccessLogsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W35
+            reason: This is the access-log destination bucket; it cannot log to itself.
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: This is the access-log destination bucket; it cannot log to itself.
+      cdk_nag:
+        rules_to_suppress:
+          - id: AwsSolutions-S1
+            reason: This is the access-log destination bucket; it cannot log to itself.
+      guard:
+        SuppressedRules:
+          - S3_BUCKET_LOGGING_ENABLED
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireAccessLogs
+            Status: Enabled
+            ExpirationInDays: 90
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+          # Once a log object expires, versioning leaves a delete marker behind.
+          # This rule removes markers that have no versions under them.
+          - Id: RemoveExpiredDeleteMarkers
+            Status: Enabled
+            ExpiredObjectDeleteMarker: true
+
+  # Lets S3 log delivery write into the log bucket (only for this account's
+  # backup bucket), and refuses any request that is not over TLS.
+  AccessLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    # cfn-guard's S3_BUCKET_SSL_REQUESTS_ONLY only accepts a statement with
+    # "Resource": "*", which S3 rejects in a bucket policy. The
+    # DenyInsecureTransport statement below does the same job, scoped to
+    # this bucket.
+    Metadata:
+      guard:
+        SuppressedRules:
+          - S3_BUCKET_SSL_REQUESTS_ONLY
+    Properties:
+      Bucket: !Ref AccessLogsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowS3ServerAccessLogDelivery
+            Effect: Allow
+            Principal:
+              Service: logging.s3.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "${AccessLogsBucket.Arn}/backup-bucket/*"
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:s3:::${BucketName}"
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt AccessLogsBucket.Arn
+              - !Sub "${AccessLogsBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    # Retain on stack delete: a bucket holding Object-Locked backups should not
+    # be silently destroyed by tearing down the stack. Empty/clean up deliberately.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    DependsOn: AccessLogsBucketPolicy
+    Properties:
+      BucketName: !Ref BucketName
+
+      # Server access logs go to AccessLogsBucket under backup-bucket/.
+      LoggingConfiguration:
+        DestinationBucketName: !Ref AccessLogsBucket
+        LogFilePrefix: backup-bucket/
+
+      # -------------------------------------------------------------------
+      # Object Lock REQUIRES versioning. Object Lock protects a specific
+      # object *version* (retention attaches to a version ID), so there must
+      # be versions to lock. S3 enforces this: you cannot enable Object Lock
+      # without versioning. Versioning also means an overwrite/delete creates
+      # a new version / delete marker rather than destroying prior bytes —
+      # which is what makes a locked backup survive an accidental or malicious
+      # delete. These two settings are a pair, not independent choices.
+      # -------------------------------------------------------------------
+      VersioningConfiguration:
+        Status: Enabled
+
+      ObjectLockEnabled: true
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule:
+          DefaultRetention:
+            Mode: !Ref ObjectLockMode
+            # Days and Years are mutually exclusive; we express retention in Days.
+            Days: !Ref ObjectLockRetentionDays
+
+      # Backups are never public. Turn on all four Block Public Access controls.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+
+      # At-rest encryption by default (SSE-S3 / AES256). SSE-KMS is a documented
+      # upgrade (customer-managed key, key-usage audit) — see README.
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+
+      # -------------------------------------------------------------------
+      # Lifecycle — "Deep Archive only on the copies nothing reads back".
+      #
+      # TWO rules are required, because the two kinds of data in this bucket
+      # age in fundamentally different ways. Getting this wrong is a subtle and
+      # expensive mistake, so it is spelled out:
+      #
+      #  1. DUMPS (backups/) get a UNIQUE key per run:
+      #       backups/2026-09-28/app-20260928T170609Z.dump
+      #     Each key is written exactly once, so it has exactly ONE version,
+      #     and that version is CURRENT forever. It NEVER becomes noncurrent.
+      #     => A NoncurrentVersionTransitions rule would NEVER fire on dumps,
+      #        leaving every nightly dump in Standard indefinitely.
+      #     => Dumps must therefore be archived by AGE, using `Transitions`.
+      #     The drill reads the newest + one older backup. While backups run
+      #     nightly both are younger than ArchiveDumpsAfterDays and still in
+      #     Standard. If backups stop for longer than that, the newest dump is
+      #     archived too and the drill reports SKIPPED and exits non-zero.
+      #
+      #  2. UPLOADS (uploads/) are synced to a STABLE key per file:
+      #       uploads/report.txt
+      #     Re-uploading a changed file creates a new CURRENT version and
+      #     demotes the previous bytes to NONCURRENT. The current version must
+      #     stay in Standard (it is live data); only superseded versions should
+      #     be archived.
+      #     => Uploads must be archived via NoncurrentVersionTransitions.
+      #
+      # Either way the principle holds: the copy you would actually restore
+      # stays in Standard. Never gate your primary restore path behind a
+      # Glacier retrieval (minutes to hours).
+      # -------------------------------------------------------------------
+      LifecycleConfiguration:
+        Rules:
+          # Rule 1 — old DB dumps, archived by age (see note 1 above).
+          #
+          # WARN: THE 128 KB FLOOR. Since September 2024, S3 will NOT transition an
+          # object smaller than 128 KB to ANY storage class by default. A small
+          # app's SQLite dump can easily be under that, in which case this rule
+          # silently does nothing.
+          #
+          # That default is usually RIGHT, and worth understanding rather than
+          # overriding: each transition costs a request, Glacier classes add ~40 KB
+          # of per-object metadata overhead (32 KB at the archive rate + 8 KB at
+          # Standard), and Deep Archive bills a 180-day minimum duration. For a
+          # 12 KB dump, archiving costs strictly MORE than leaving it in Standard.
+          #
+          # So we state the threshold EXPLICITLY with ObjectSizeGreaterThan rather
+          # than relying on an invisible default. Dumps below it stay in Standard —
+          # which is both cheaper and instantly restorable. Real Postgres dumps
+          # usually exceed it, so the rule earns its keep there.
+          - Id: OldDumpsToDeepArchive
+            Status: Enabled
+            Prefix: backups/
+            ObjectSizeGreaterThan: !Ref MinSizeToArchiveBytes
+            Transitions:
+              - StorageClass: DEEP_ARCHIVE
+                TransitionInDays: !Ref ArchiveDumpsAfterDays
+            # A dump key is written once, but manifests could in principle be
+            # rewritten; archive any superseded versions here too rather than
+            # leaving them in Standard forever.
+            NoncurrentVersionTransitions:
+              - StorageClass: DEEP_ARCHIVE
+                TransitionInDays: !Ref ArchiveDumpsAfterDays
+
+          # Rule 2 — superseded uploads, archived once noncurrent (see note 2),
+          # with an expiration at UploadVersionExpireDays meant to stop old
+          # versions piling up. S3 won't delete a version that is still locked
+          # (retention or legal hold), so this can't cut a retention period
+          # short. Locked versions are skipped; see README Costs.
+          - Id: SupersededUploadVersionsToDeepArchive
+            Status: Enabled
+            Prefix: uploads/
+            NoncurrentVersionTransitions:
+              - StorageClass: DEEP_ARCHIVE
+                TransitionInDays: !Ref ArchiveOldUploadVersionsAfterDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref UploadVersionExpireDays
+
+          # Rule 3 — bucket-wide hygiene: failed multipart uploads leave orphan
+          # parts that are billed but invisible in a normal object listing.
+          - Id: AbortStaleMultipartUploads
+            Status: Enabled
+            Prefix: ""
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+
+  # Refuse any request to the backup bucket that is not over TLS. This is a
+  # Deny, so it grants nothing; Block Public Access stays on.
+  BackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    # See the note on AccessLogsBucketPolicy: the cfn-guard rule needs
+    # "Resource": "*", which S3 rejects. This statement is scoped to the bucket.
+    Metadata:
+      guard:
+        SuppressedRules:
+          - S3_BUCKET_SSL_REQUESTS_ONLY
+    Properties:
+      Bucket: !Ref BackupBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt BackupBucket.Arn
+              - !Sub "${BackupBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+Outputs:
+  BackupBucketName:
+    Description: Name of the backup bucket.
+    Value: !Ref BackupBucket
+  BackupBucketArn:
+    Description: ARN of the backup bucket.
+    Value: !GetAtt BackupBucket.Arn
+  AccessLogsBucketName:
+    Description: Name of the bucket that receives the backup bucket's server access logs.
+    Value: !Ref AccessLogsBucket
+  ObjectLockModeInEffect:
+    Description: Object Lock default retention mode configured on the bucket.
+    Value: !Ref ObjectLockMode

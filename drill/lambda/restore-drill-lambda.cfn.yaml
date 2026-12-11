@@ -1,0 +1,385 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  app-backups-on-s3: the restore drill as a Lambda container image, run twice a week by
+  EventBridge Scheduler. A read-only function role, an SNS alarm topic (or bring
+  your own), a CloudWatch alarm on function errors, and a second alarm that fires
+  when the function stops running. See drill/README.md, Option B.
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: >
+      ECR image URI of the drill image, built from drill/lambda/Dockerfile for
+      x86_64, for example 111122223333.dkr.ecr.us-east-1.amazonaws.com/restore-drill:1.
+      The repository must be in this account and Region.
+    AllowedPattern: "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com(\\.cn)?/.+$"
+
+  Track:
+    Type: String
+    Default: aws-cli-sync
+    AllowedValues: [aws-cli-sync, rclone, restic]
+    Description: Which track's restore-verify.sh the function runs.
+
+  BackupBucketName:
+    Type: String
+    Default: ""
+    Description: >
+      Dump-track bucket (aws-cli-sync and rclone). Leave empty for the restic track.
+
+  ResticRepoBucketName:
+    Type: String
+    Default: ""
+    Description: Restic repository bucket. Leave empty for the other tracks.
+
+  ResticPasswordSecretArn:
+    Type: String
+    Default: ""
+    Description: >
+      Secrets Manager secret that holds the restic repository password as plain
+      text. Needed for the restic track only.
+
+  SnsTopicArn:
+    Type: String
+    Default: ""
+    Description: >
+      Existing SNS topic for alarms. Leave empty to create one, encrypted with a
+      customer managed KMS key that this template also creates. If you bring a
+      topic that is encrypted, its key must allow cloudwatch.amazonaws.com and the
+      function role kms:GenerateDataKey* and kms:Decrypt. A topic encrypted with
+      alias/aws/sns cannot receive CloudWatch alarms.
+
+  ResticPasswordSecretKmsKeyArn:
+    Type: String
+    Default: ""
+    Description: >
+      Only if the restic password secret is encrypted with a customer managed KMS
+      key: that key's ARN, so the function role can decrypt the secret. Leave empty
+      for a secret under the default aws/secretsmanager key.
+
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: >
+      Email address to subscribe to the topic this template creates. Ignored when
+      SnsTopicArn is set. The address must confirm the subscription.
+
+  Count:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 50
+    Description: Recovery points to verify, newest first.
+
+  MaxAgeHours:
+    Type: Number
+    Default: 48
+    MinValue: 0
+    Description: >
+      Fail the drill when the newest backup is older than this many hours. Set it
+      to your backup interval plus some slack. 0 turns the check off.
+
+  ScheduleExpression:
+    Type: String
+    Default: cron(30 3 ? * WED,SUN *)
+    Description: >
+      EventBridge Scheduler expression, evaluated in UTC. The default is Wednesdays
+      and Sundays at 03:30. NotRunningAlarm fires after 7 days without a run, so
+      keep the gap between runs under 7 days.
+
+  TimeoutSeconds:
+    Type: Number
+    Default: 900
+    MinValue: 60
+    MaxValue: 1800
+    Description: >
+      Function timeout in seconds. 1,800 (30 minutes) is the Lambda maximum. If
+      your dump needs longer, run the same script on ECS or CodeBuild.
+
+  MemorySize:
+    Type: Number
+    Default: 1024
+    MinValue: 256
+    MaxValue: 10240
+    Description: Memory in MB. Lambda scales CPU with it, and hashing a large dump needs CPU.
+
+  EphemeralStorageSize:
+    Type: Number
+    Default: 2048
+    MinValue: 512
+    MaxValue: 10240
+    Description: >
+      /tmp size in MB. Set it above twice your largest dump: the drill holds the
+      downloaded dump and the restored copy.
+
+Conditions:
+  CreateTopic: !Equals [!Ref SnsTopicArn, ""]
+  CreateSubscription: !And
+    - !Equals [!Ref SnsTopicArn, ""]
+    - !Not [!Equals [!Ref AlarmEmail, ""]]
+  HasBackupBucket: !Not [!Equals [!Ref BackupBucketName, ""]]
+  HasResticBucket: !Not [!Equals [!Ref ResticRepoBucketName, ""]]
+  HasSecret: !Not [!Equals [!Ref ResticPasswordSecretArn, ""]]
+  HasSecretKmsKey: !And
+    - !Not [!Equals [!Ref ResticPasswordSecretArn, ""]]
+    - !Not [!Equals [!Ref ResticPasswordSecretKmsKeyArn, ""]]
+
+Resources:
+  # Customer managed key for the alarm topic. Do not swap it for alias/aws/sns:
+  # CloudWatch alarms cannot publish to a topic encrypted with the AWS managed
+  # key, because its key policy cannot be edited, and the alarms would then fail
+  # without any sign. The key policy follows the SNS developer guide: the
+  # cloudwatch.amazonaws.com service principal needs kms:GenerateDataKey* and
+  # kms:Decrypt. The function role gets the same two actions in its own policy.
+  AlarmTopicKey:
+    Type: AWS::KMS::Key
+    Condition: CreateTopic
+    Properties:
+      Description: Encrypts the restore drill alarm topic
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: kms:*
+            Resource: "*"
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action:
+              - kms:GenerateDataKey*
+              - kms:Decrypt
+            Resource: "*"
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: CreateTopic
+    Properties:
+      DisplayName: restore drill
+      KmsMasterKeyId: !GetAtt AlarmTopicKey.Arn
+
+  AlarmSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: CreateSubscription
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  DrillLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-drill"
+      RetentionInDays: 90
+
+  # The function role only reads. No s3:Put*, no s3:Delete*, no
+  # s3:BypassGovernanceRetention.
+  DrillFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: restore-drill-read-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt DrillLogGroup.Arn
+              # GetObjectVersion: the drill fetches uploads/ files at the VersionId
+              # recorded in the manifest.
+              - !If
+                - HasBackupBucket
+                - Sid: ReadBackups
+                  Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:GetObjectVersion
+                  Resource: !Sub "arn:${AWS::Partition}:s3:::${BackupBucketName}/*"
+                - !Ref AWS::NoValue
+              - !If
+                - HasBackupBucket
+                - Sid: ListBackups
+                  Effect: Allow
+                  Action: s3:ListBucket
+                  Resource: !Sub "arn:${AWS::Partition}:s3:::${BackupBucketName}"
+                - !Ref AWS::NoValue
+              # restic runs with --no-lock, so reading is enough.
+              - !If
+                - HasResticBucket
+                - Sid: ReadResticRepo
+                  Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Sub "arn:${AWS::Partition}:s3:::${ResticRepoBucketName}/*"
+                - !Ref AWS::NoValue
+              - !If
+                - HasResticBucket
+                - Sid: ListResticRepo
+                  Effect: Allow
+                  Action: s3:ListBucket
+                  Resource: !Sub "arn:${AWS::Partition}:s3:::${ResticRepoBucketName}"
+                - !Ref AWS::NoValue
+              - !If
+                - HasSecret
+                - Sid: ReadResticPassword
+                  Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref ResticPasswordSecretArn
+                - !Ref AWS::NoValue
+              - !If
+                - HasSecretKmsKey
+                - Sid: DecryptResticPassword
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref ResticPasswordSecretKmsKeyArn
+                - !Ref AWS::NoValue
+              # Only for the topic this template creates. For a topic you bring,
+              # grant these on its key yourself, if it has one.
+              - !If
+                - CreateTopic
+                - Sid: UseAlarmTopicKey
+                  Effect: Allow
+                  Action:
+                    - kms:GenerateDataKey
+                    - kms:Decrypt
+                  Resource: !GetAtt AlarmTopicKey.Arn
+                - !Ref AWS::NoValue
+              - Sid: AlarmOnFailure
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !If [CreateTopic, !Ref AlarmTopic, !Ref SnsTopicArn]
+
+  DrillFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      PackageType: Image
+      Code:
+        ImageUri: !Ref ImageUri
+      Architectures: [x86_64]
+      Role: !GetAtt DrillFunctionRole.Arn
+      Timeout: !Ref TimeoutSeconds
+      MemorySize: !Ref MemorySize
+      EphemeralStorage:
+        Size: !Ref EphemeralStorageSize
+      LoggingConfig:
+        LogGroup: !Ref DrillLogGroup
+      Environment:
+        Variables:
+          TRACK: !Ref Track
+          COUNT: !Ref Count
+          MAX_AGE_HOURS: !Ref MaxAgeHours
+          BACKUP_BUCKET: !Ref BackupBucketName
+          RESTIC_REPO_BUCKET: !Ref ResticRepoBucketName
+          RESTIC_PASSWORD_SECRET_ARN: !Ref ResticPasswordSecretArn
+          SNS_TOPIC_ARN: !If [CreateTopic, !Ref AlarmTopic, !Ref SnsTopicArn]
+
+  # A failed drill raises. Without this, Lambda would retry an asynchronous
+  # invocation twice and the same failure would alarm three times.
+  DrillEventInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref DrillFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: invoke-restore-drill
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt DrillFunction.Arn
+
+  DrillSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Description: Restore drill, twice a week by default.
+      ScheduleExpression: !Ref ScheduleExpression
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      State: ENABLED
+      Target:
+        Arn: !GetAtt DrillFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: "{}"
+        RetryPolicy:
+          MaximumRetryAttempts: 0
+
+  # The script alarms on a failed check. This alarm covers a function that fails
+  # before it can: a timeout, an out-of-memory kill, a broken image.
+  ErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The restore drill function failed. Read its log group.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DrillFunction
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !If [CreateTopic, !Ref AlarmTopic, !Ref SnsTopicArn]
+
+  # Dead-man's switch: no invocation for seven days means the schedule is
+  # disabled, deleted or broken. Missing data counts as breaching here. CloudWatch
+  # allows at most 604,800 seconds (7 days) for Period x EvaluationPeriods, so the
+  # default schedule runs twice a week and leaves a gap of at most 4 days.
+  NotRunningAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The restore drill has not run for 7 days.
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DrillFunction
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 7
+      DatapointsToAlarm: 7
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - !If [CreateTopic, !Ref AlarmTopic, !Ref SnsTopicArn]
+
+Outputs:
+  FunctionName:
+    Description: Name of the drill function. Invoke it once by hand to test.
+    Value: !Ref DrillFunction
+  AlarmTopicArn:
+    Description: SNS topic that receives drill alarms.
+    Value: !If [CreateTopic, !Ref AlarmTopic, !Ref SnsTopicArn]

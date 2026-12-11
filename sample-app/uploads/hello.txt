@@ -1,0 +1,3 @@
+This is a sample upload. The cookbook backs up this uploads/ directory
+alongside the SQLite DB so the restore drill can verify both. Replace with your
+app's real user-uploaded files.
